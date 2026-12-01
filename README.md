@@ -11,7 +11,7 @@ Most compressors look for repeated strings and call it a day. `jez` asks the mod
 
 Text is tokenized, fed through a small language model one token at a time, and each token is arithmetic-coded under the model's exact probability distribution for that position. When the model is confident, the token costs almost nothing — a few bits. When it's surprised, it pays the full price. Decompression replays the same guesses and reads the code back, bit for bit, so it comes out identical every time. No calls to `zlib` (or anything else) afterwards; the probability model *is* the compressor.
 
-The round-trip only stays honest if encoder and decoder see the same numbers, so probabilities are quantized to a $2^{24}$ CDF and the arithmetic coder runs at 32-bit precision. One fudged count and the stream desyncs, which is why batching is fixed at 32 lanes and windows are 512 tokens.
+The round-trip only stays honest if encoder and decoder see the same numbers, so probabilities are quantized to a 2^24 CDF and the arithmetic coder runs at 32-bit precision. One fudged count and the stream desyncs, which is why batching is fixed at 32 lanes and windows are 512 tokens.
 
 Everything runs locally in a pure-Rust binary on Windows, Linux, and macOS. No API keys, no servers, no Python, no C/C++ runtime. Just the model doing its best impression of you.
 
@@ -74,6 +74,10 @@ Under the hood is the same 65.1M-parameter Qwen3 model Mommy uses (`SupraLabs/Su
 The weights are never bundled in the crate (it would make it large and undownloadable through no fault of yours). `cargo install jez` gets you the binary; the ~256 MB `.safetensors` and `tokenizer.json` are yours to fetch once and reuse offline.
 
 Compressed files are `JEZ1`-framed: a small header with the original length and per-window token counts, then one arithmetic-coded stream per window.
+
+## Performance
+
+On prose, logs, and code — the boring predictable stuff — expect roughly **25–35% of the original size**. Speed is about **500–800 tokens per second** on my CPU. Your mileage will vary hard: the more the model already knows what you're going to say, the smaller it gets and the faster it feels. Feed it random noise and it'll happily make it bigger.
 
 ## Limitations
 
