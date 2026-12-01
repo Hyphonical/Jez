@@ -1,0 +1,28 @@
+# Rust build output
+/target/
+
+# Bundled weights and converted packs
+model/*.bpk
+model/*.safetensors
+/model/*.bpk
+/model/*.safetensors
+
+# Release staging
+/dist/
+
+# Environment and credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+
+# Editors and OS files
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
+.internal/

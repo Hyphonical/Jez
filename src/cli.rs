@@ -1,0 +1,354 @@
+//! Help output is best-effort: ignored writes must not fail parsing.
+
+use std::io;
+use std::io::Write;
+use std::path::Path;
+use std::path::PathBuf;
+
+use crate::palette::CYAN;
+use crate::palette::FOREGROUND;
+use crate::term::ColorChoice;
+use crate::term::Term;
+use crate::term::WIDTH;
+use crate::term::pad;
+use crate::term::wrap;
+
+// ── Constants ────────────────────────────────────────────────────────────────
+#[rustfmt::skip]
+const VERSION_LINE: &str = "Jez";
+#[rustfmt::skip]
+const COMPRESS:     &str = "compress";
+#[rustfmt::skip]
+const DECOMPRESS:   &str = "decompress";
+
+// ── Types ────────────────────────────────────────────────────────────────────
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    Compress,
+    Decompress,
+}
+
+#[rustfmt::skip]
+pub(crate) struct Config {
+    pub(crate) mode:      Mode,
+    pub(crate) input:     PathBuf,
+    pub(crate) output:    PathBuf,
+    pub(crate) no_color:  bool,
+    pub(crate) model_dir: Option<PathBuf>,
+}
+
+pub(crate) enum Action {
+    Run(Config),
+    Exit(i32),
+}
+
+enum InfoRequest {
+    None,
+    Help,
+    Version,
+}
+
+struct TailOptions {
+    color: ColorChoice,
+    info: InfoRequest,
+}
+
+struct ParseError {
+    title: String,
+    detail: String,
+}
+
+#[rustfmt::skip]
+struct FlagRow {
+    flag:    &'static str,
+    alias:   &'static str,
+    desc:    &'static str,
+    kind:    &'static str,
+}
+
+// ── Functions ────────────────────────────────────────────────────────────────
+pub(crate) fn parse() -> Action {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let color = if args.iter().any(|arg| arg == "--no-color") {
+        ColorChoice::Never
+    } else {
+        ColorChoice::Auto
+    };
+    match parse_args(&args) {
+        Ok(action) => action,
+        Err(err) => fail_arg(color, &err.title, &err.detail, Some("see jez --help")),
+    }
+}
+
+// ── Helpers ──────────────────────────────────────────────────────────────────
+fn flags() -> Vec<FlagRow> {
+    vec![
+        FlagRow {
+            flag: "<input>",
+            alias: "",
+            desc: "File to compress or decompress",
+            kind: "path",
+        },
+        FlagRow {
+            flag: "[output]",
+            alias: "",
+            desc: "Output path (defaults next to input)",
+            kind: "path",
+        },
+        FlagRow {
+            flag: "--model-dir",
+            alias: "",
+            desc: "Directory with model weights and tokenizer",
+            kind: "path",
+        },
+        FlagRow {
+            flag: "--no-color",
+            alias: "",
+            desc: "Plain output without color",
+            kind: "bool",
+        },
+        FlagRow {
+            flag: "--help",
+            alias: "-h",
+            desc: "Show help",
+            kind: "bool",
+        },
+        FlagRow {
+            flag: "--version",
+            alias: "-V",
+            desc: "Show the version",
+            kind: "bool",
+        },
+    ]
+}
+
+fn parse_args(raw: &[String]) -> Result<Action, ParseError> {
+    let mut iter = raw.iter();
+    let Some(first) = iter.next() else {
+        return Err(ParseError {
+            title: "missing command".to_string(),
+            detail: "expected 'compress' or 'decompress'".to_string(),
+        });
+    };
+    match first.as_str() {
+        "-h" | "--help" => {
+            print_help(ColorChoice::Auto);
+            return Ok(Action::Exit(0));
+        }
+        "-V" | "--version" => {
+            println!("{VERSION_LINE} {}", env!("CARGO_PKG_VERSION"));
+            return Ok(Action::Exit(0));
+        }
+        _ => {}
+    }
+    let mode = parse_mode(first)?;
+    let tail: Vec<String> = iter.cloned().collect();
+    parse_tail(mode, &tail)
+}
+
+fn parse_mode(raw: &str) -> Result<Mode, ParseError> {
+    match raw {
+        COMPRESS => Ok(Mode::Compress),
+        DECOMPRESS => Ok(Mode::Decompress),
+        other => Err(ParseError {
+            title: format!("unexpected argument '{other}'"),
+            detail: "expected 'compress' or 'decompress'".to_string(),
+        }),
+    }
+}
+
+fn parse_tail(mode: Mode, raw: &[String]) -> Result<Action, ParseError> {
+    let mut color = ColorChoice::Auto;
+    let mut model_dir: Option<PathBuf> = None;
+    let mut positionals: Vec<PathBuf> = Vec::new();
+    let mut iter = raw.iter().peekable();
+    let mut info = InfoRequest::None;
+    while let Some(arg) = iter.next() {
+        let (flag, inline) = split_flag(arg);
+        match flag {
+            "-h" | "--help" if inline.is_none() => info = InfoRequest::Help,
+            "-V" | "--version" if inline.is_none() => {
+                if !matches!(info, InfoRequest::Help) {
+                    info = InfoRequest::Version;
+                }
+            }
+            "--no-color" if inline.is_none() => color = ColorChoice::Never,
+            "--model-dir" => {
+                let val = next_value(flag, inline, &mut iter, "expected a path")?;
+                model_dir = Some(PathBuf::from(val));
+            }
+            other if other.starts_with('-') => {
+                return Err(ParseError {
+                    title: format!("unexpected argument '{arg}'"),
+                    detail: "unknown option".to_string(),
+                });
+            }
+            _ => positionals.push(PathBuf::from(arg)),
+        }
+    }
+    let options = TailOptions { color, info };
+    finish_action(mode, &positionals, model_dir, &options)
+}
+
+fn finish_action(
+    mode: Mode,
+    positionals: &[PathBuf],
+    model_dir: Option<PathBuf>,
+    options: &TailOptions,
+) -> Result<Action, ParseError> {
+    match options.info {
+        InfoRequest::Help => {
+            print_help(options.color);
+            return Ok(Action::Exit(0));
+        }
+        InfoRequest::Version => {
+            println!("{VERSION_LINE} {}", env!("CARGO_PKG_VERSION"));
+            return Ok(Action::Exit(0));
+        }
+        InfoRequest::None => {}
+    }
+    let Some(input) = positionals.first().cloned() else {
+        return Err(ParseError {
+            title: "missing input".to_string(),
+            detail: "expected a file path".to_string(),
+        });
+    };
+    if positionals.len() > 2 {
+        return Err(ParseError {
+            title: format!("unexpected argument '{}'", positionals[2].display()),
+            detail: "expected at most input and output".to_string(),
+        });
+    }
+    let output = positionals
+        .get(1)
+        .cloned()
+        .unwrap_or_else(|| default_output(&input, mode));
+    let no_color = matches!(options.color, ColorChoice::Never);
+    Ok(Action::Run(Config {
+        mode,
+        input,
+        output,
+        no_color,
+        model_dir,
+    }))
+}
+
+fn default_output(input: &Path, mode: Mode) -> PathBuf {
+    match mode {
+        Mode::Compress => {
+            let mut owned = input.as_os_str().to_owned();
+            owned.push(".jez");
+            PathBuf::from(owned)
+        }
+        Mode::Decompress => {
+            if let Some(parent) = input.parent() {
+                let name = input
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("output.bin");
+                let stripped = name.strip_suffix(".jez").unwrap_or(name);
+                parent.join(stripped)
+            } else {
+                input.with_extension("")
+            }
+        }
+    }
+}
+
+fn split_flag(arg: &str) -> (&str, Option<&str>) {
+    match arg.split_once('=') {
+        Some((name, value)) => (name, Some(value)),
+        None => (arg, None),
+    }
+}
+
+fn next_value<'a>(
+    flag: &str,
+    inline: Option<&'a str>,
+    args: &mut std::iter::Peekable<std::slice::Iter<'a, String>>,
+    expected: &str,
+) -> Result<&'a str, ParseError> {
+    if let Some(val) = inline {
+        if val.is_empty() {
+            return Err(ParseError {
+                title: format!("missing value for '{flag}'"),
+                detail: expected.to_string(),
+            });
+        }
+        return Ok(val);
+    }
+    args.next().map(String::as_str).ok_or_else(|| ParseError {
+        title: format!("missing value for '{flag}'"),
+        detail: expected.to_string(),
+    })
+}
+
+fn fail_arg(color: ColorChoice, title: &str, detail: &str, hint: Option<&str>) -> Action {
+    let term = Term::stderr(color);
+    let mut err = io::stderr().lock();
+    term.error(&mut err, title, Some(detail), hint);
+    Action::Exit(2)
+}
+
+fn print_help(color: ColorChoice) {
+    let term = Term::stdout(color);
+    let mut out = io::stdout().lock();
+    let header = format!("Jez (v{})", env!("CARGO_PKG_VERSION"));
+    term.rule(&mut out, &header);
+    for line in wrap(env!("CARGO_PKG_DESCRIPTION"), WIDTH - 2) {
+        let _ = writeln!(out, "  {}", term.paint(&line, CYAN));
+    }
+    term.group(&mut out, "Usage");
+    let _ = writeln!(
+        out,
+        "    {}",
+        term.paint(
+            "jez <compress|decompress> [options] <input> [output]",
+            FOREGROUND
+        )
+    );
+    term.group(&mut out, "Options");
+    print_flag_rows(&term, &mut out);
+    term.group(&mut out, "Examples");
+    print_examples(&term, &mut out);
+}
+
+fn print_flag_rows(term: &Term, out: &mut io::StdoutLock<'static>) {
+    let flags = flags();
+    let w_flag = flags.iter().map(|r| r.flag.len()).max().unwrap_or(0) + 2;
+    let w_alias = flags.iter().map(|r| r.alias.len()).max().unwrap_or(0) + 2;
+    let w_desc = flags.iter().map(|r| r.desc.len()).max().unwrap_or(0) + 2;
+    let w_kind = flags.iter().map(|r| r.kind.len()).max().unwrap_or(0) + 2;
+    for r in &flags {
+        let left = format!("    {}{}", pad(r.flag, w_flag), pad(r.alias, w_alias));
+        let right = format!("{}{}", pad(r.desc, w_desc), pad(r.kind, w_kind));
+        let _ = writeln!(
+            out,
+            "{}{}",
+            term.paint(&left, FOREGROUND),
+            term.paint(&right, CYAN)
+        );
+    }
+}
+
+fn print_examples(term: &Term, out: &mut io::StdoutLock<'static>) {
+    let examples = examples();
+    let w_cmd = examples.iter().map(|(c, _)| c.len()).max().unwrap_or(0) + 2;
+    for (cmd, desc) in &examples {
+        let left = pad(&format!("    {cmd}"), w_cmd + 4);
+        let _ = writeln!(
+            out,
+            "{}{}",
+            term.paint(&left, FOREGROUND),
+            term.paint(desc, CYAN)
+        );
+    }
+}
+
+fn examples() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("jez compress notes.txt", "notes.txt.jez next to the input"),
+        ("jez decompress notes.txt.jez", "restores notes.txt"),
+        ("jez compress big.log out.jez", "explicit output path"),
+    ]
+}
