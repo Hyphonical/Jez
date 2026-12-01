@@ -1,8 +1,5 @@
 # Jez 🗃️
 
-> [!NOTE]
-> Current status: Alpha. It round-trips, but it's slow and picky. Handle with care.
-
 Lossless LLM-powered text compression via neural arithmetic coding. Pure-Rust single binary on the Burn Flex backend.
 
 ## Why & how it works
@@ -69,7 +66,7 @@ Set `NO_COLOR` or pass `--no-color` when you want it quiet.
 
 ## Model & weights
 
-Under the hood is the same 65.1M-parameter Qwen3 model Mommy uses (`SupraLabs/Supra2.5-Pro-Base`): 12 layers, 640 hidden size, 16,384-token ByteLevel BPE vocabulary, 512-token context window, tied embeddings, RoPE. Inference is pure Rust on `burn` (Flex SIMD backend + Rayon), KV-cached, and driven by the model's log-softmax at every position — no temperature, no sampling, just the distribution.
+Under the hood is a 65.1M-parameter Qwen3 model (`SupraLabs/Supra2.5-Pro-Base`): 12 layers, 640 hidden size, 16,384-token ByteLevel BPE vocabulary, 512-token context window, tied embeddings, RoPE. Inference is pure Rust on `burn` (Flex SIMD backend + Rayon), KV-cached, and driven by the model's log-softmax at every position — no temperature, no sampling, just the distribution.
 
 The weights are never bundled in the crate (it would make it large and undownloadable through no fault of yours). `cargo install jez` gets you the binary; the ~256 MB `.safetensors` and `tokenizer.json` are yours to fetch once and reuse offline.
 
