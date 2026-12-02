@@ -38,6 +38,12 @@ impl<'m, 'p, 't> Batch<'m, 'p, 't> {
         }
     }
 
+    fn table(&self, logits: &[f32], lane: usize) -> anyhow::Result<Vec<u32>> {
+        let vocab = self.model.vocab_size();
+        let row = &logits[lane * vocab..(lane + 1) * vocab];
+        probs_to_cdf(&softmax(row), CDF_TOTAL)
+    }
+
     pub(crate) fn encode_group(&mut self, parts: &[&[u32]]) -> anyhow::Result<Vec<(u32, Vec<u8>)>> {
         let steps = parts.iter().map(|part| part.len()).max().unwrap_or(0);
         let mut cache = KvCache::new(steps.max(1), self.device);
@@ -48,13 +54,11 @@ impl<'m, 'p, 't> Batch<'m, 'p, 't> {
             let logits =
                 self.model
                     .next_logits_batch(&previous, position, &mut cache, self.device)?;
-            let vocab = self.model.vocab_size();
             for (lane, part) in parts.iter().enumerate() {
                 let Some(&token) = part.get(position) else {
                     continue;
                 };
-                let row = &logits[lane * vocab..(lane + 1) * vocab];
-                let table = probs_to_cdf(&softmax(row), CDF_TOTAL)?;
+                let table = self.table(&logits, lane)?;
                 encoders[lane].encode_symbol(&table, usize::try_from(token)?);
                 previous[lane] = token;
                 self.done += 1;
@@ -88,13 +92,11 @@ impl<'m, 'p, 't> Batch<'m, 'p, 't> {
             let logits =
                 self.model
                     .next_logits_batch(&previous, position, &mut cache, self.device)?;
-            let vocab = self.model.vocab_size();
             for lane in 0..decoders.len() {
                 if position >= counts[lane] {
                     continue;
                 }
-                let row = &logits[lane * vocab..(lane + 1) * vocab];
-                let table = probs_to_cdf(&softmax(row), CDF_TOTAL)?;
+                let table = self.table(&logits, lane)?;
                 let token = u32::try_from(decoders[lane].decode_symbol(&table))?;
                 parts[lane].push(token);
                 previous[lane] = token;

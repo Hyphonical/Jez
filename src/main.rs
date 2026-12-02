@@ -2,6 +2,7 @@ mod batch;
 mod cdf;
 mod cli;
 mod coder;
+mod download;
 mod frame;
 mod palette;
 mod progress;
@@ -11,24 +12,23 @@ mod tokenizer;
 
 use std::fs;
 use std::io;
-use std::path::Path;
-use std::path::PathBuf;
 use std::time::Instant;
 
 use burn::prelude::*;
 
-use batch::Batch;
-use cli::Action;
-use cli::Config;
-use cli::Mode;
-use frame::read_frame;
-use frame::write_frame;
-use progress::Progress;
-use qwen3::Qwen3Config;
-use qwen3::Qwen3Model;
-use term::ColorChoice;
-use term::Term;
-use tokenizer::Tokenizer;
+use crate::batch::Batch;
+use crate::cli::Action;
+use crate::cli::Config;
+use crate::cli::DownloadConfig;
+use crate::cli::Mode;
+use crate::frame::read_frame;
+use crate::frame::write_frame;
+use crate::progress::Progress;
+use crate::qwen3::Qwen3Config;
+use crate::qwen3::Qwen3Model;
+use crate::term::ColorChoice;
+use crate::term::Term;
+use crate::tokenizer::Tokenizer;
 
 // ── Functions ────────────────────────────────────────────────────────────────
 fn main() {
@@ -36,21 +36,16 @@ fn main() {
 }
 
 fn real_main() -> i32 {
-    let config = match cli::parse() {
-        Action::Run(c) => c,
-        Action::Exit(code) => return code,
-    };
-    run(&config)
+    match cli::parse() {
+        Action::Run(config) => run(&config),
+        Action::Download(config) => run_download(&config),
+        Action::Exit(code) => code,
+    }
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 fn run(config: &Config) -> i32 {
-    let choice = if config.no_color {
-        ColorChoice::Never
-    } else {
-        ColorChoice::Auto
-    };
-    let term = Term::stderr(choice);
+    let term = Term::stderr(choice(config.no_color));
     let device = Device::default();
     let verb = match config.mode {
         Mode::Compress => "compress",
@@ -71,44 +66,39 @@ fn run(config: &Config) -> i32 {
         Mode::Compress => compress_file(config, &term, &mut stderr, &device),
         Mode::Decompress => decompress_file(config, &term, &mut stderr, &device),
     };
-    match result {
-        Ok(()) => 0,
-        Err(err) => {
-            term.error(
-                &mut stderr,
-                &format!("{verb} failed"),
-                Some(&format!("{err:#}")),
-                Some("pass --model-dir <path>"),
-            );
-            1
-        }
+    finish(
+        &term,
+        &mut stderr,
+        result,
+        &format!("{verb} failed"),
+        "pass --model-dir <path>",
+    )
+}
+
+fn run_download(config: &DownloadConfig) -> i32 {
+    let term = Term::stderr(choice(config.no_color));
+    let mut stderr = io::stderr().lock();
+    if term.is_tty() {
+        term.rule(&mut stderr, "Jez");
+        term.row(&mut stderr, "action", "download", palette::FOREGROUND);
     }
+    let result = download::run(config, &term, &mut stderr);
+    finish(
+        &term,
+        &mut stderr,
+        result,
+        "download failed",
+        "check your connection and try again",
+    )
 }
 
 fn open_model(config: &Config, device: &Device) -> anyhow::Result<(Qwen3Model, Tokenizer, usize)> {
-    let dir = config
-        .model_dir
-        .clone()
-        .unwrap_or_else(|| PathBuf::from("model"));
-    let weights = find_weights(&dir)?;
-    let tokenizer = Tokenizer::load(dir.join("tokenizer.json"))?;
+    let (weights, tokenizer_path) = download::resolve_model_files(config.model_dir.as_deref())?;
+    let tokenizer = Tokenizer::load(tokenizer_path)?;
     let model_config = Qwen3Config::hardcoded();
     let window = model_config.context_len();
     let model = Qwen3Model::load(model_config, weights, device)?;
     Ok((model, tokenizer, window))
-}
-
-fn find_weights(dir: &Path) -> anyhow::Result<PathBuf> {
-    for name in ["Supra-2.5-Pro-Base.safetensors", "model.safetensors"] {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
-    }
-    anyhow::bail!(
-        "no weights in {} (expected Supra-2.5-Pro-Base.safetensors or model.safetensors)",
-        dir.display()
-    )
 }
 
 fn compress_file(
@@ -127,7 +117,7 @@ fn compress_file(
     let parts: Vec<&[u32]> = ids.chunks(window).collect();
     {
         let mut batch = Batch::new(&model, device, &mut progress);
-        for group in parts.chunks(batch::LANES) {
+        for group in parts.chunks(config.lanes) {
             chunks.extend(batch.encode_group(group)?);
         }
     }
@@ -164,7 +154,7 @@ fn decompress_file(
     device: &Device,
 ) -> anyhow::Result<()> {
     let started = Instant::now();
-    let (model, tokenizer, _window) = open_model(config, device)?;
+    let (model, tokenizer, _) = open_model(config, device)?;
     let frame = fs::read(&config.input)
         .map_err(|error| anyhow::anyhow!("failed to read {}: {error}", config.input.display()))?;
     let (original_len, mut windows) = read_frame(&frame)?;
@@ -174,7 +164,7 @@ fn decompress_file(
     {
         let mut batch = Batch::new(&model, device, &mut progress);
         while !windows.is_empty() {
-            let take = batch::LANES.min(windows.len());
+            let take = config.lanes.min(windows.len());
             let group: Vec<(usize, Vec<u8>)> = windows.drain(..take).collect();
             ids.extend(batch.decode_group(group)?);
         }
@@ -215,5 +205,29 @@ fn print_summary(term: &Term, stderr: &mut io::StderrLock<'_>, config: &Config, 
     );
     if let Some(dir) = &config.model_dir {
         term.row(stderr, "model", &dir.display().to_string(), palette::CYAN);
+    }
+}
+
+fn choice(no_color: bool) -> ColorChoice {
+    if no_color {
+        ColorChoice::Never
+    } else {
+        ColorChoice::Auto
+    }
+}
+
+fn finish(
+    term: &Term,
+    stderr: &mut io::StderrLock<'_>,
+    result: anyhow::Result<()>,
+    title: &str,
+    hint: &str,
+) -> i32 {
+    match result {
+        Ok(()) => 0,
+        Err(err) => {
+            term.error(stderr, title, Some(&format!("{err:#}")), Some(hint));
+            1
+        }
     }
 }

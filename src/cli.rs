@@ -20,6 +20,19 @@ const VERSION_LINE: &str = "Jez";
 const COMPRESS:     &str = "compress";
 #[rustfmt::skip]
 const DECOMPRESS:   &str = "decompress";
+#[rustfmt::skip]
+const DOWNLOAD:     &str = "download";
+#[rustfmt::skip]
+const ROWS: &[(&str, &str, &str, &str)] = &[
+    ("<input>",      "",    "File to compress or decompress",                     "path"),
+    ("[output]",     "",    "Output path (defaults next to input)",               "path"),
+    ("--model-dir",  "",    "Directory with model weights and tokenizer",         "path"),
+    ("--lanes",      "",    "Batch lanes for compress/decompress (must match decode)", "n"),
+    ("--force",      "",    "Re-download model files even if present (download only)", "bool"),
+    ("--no-color",   "",    "Plain output without color",                        "bool"),
+    ("--help",       "-h",  "Show help",                                        "bool"),
+    ("--version",    "-V",  "Show the version",                                  "bool"),
+];
 
 // ── Types ────────────────────────────────────────────────────────────────────
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,10 +48,19 @@ pub(crate) struct Config {
     pub(crate) output:    PathBuf,
     pub(crate) no_color:  bool,
     pub(crate) model_dir: Option<PathBuf>,
+    pub(crate) lanes:     usize,
+}
+
+#[rustfmt::skip]
+pub(crate) struct DownloadConfig {
+    pub(crate) model_dir: Option<PathBuf>,
+    pub(crate) no_color:  bool,
+    pub(crate) force:     bool,
 }
 
 pub(crate) enum Action {
     Run(Config),
+    Download(DownloadConfig),
     Exit(i32),
 }
 
@@ -51,6 +73,8 @@ enum InfoRequest {
 struct TailOptions {
     color: ColorChoice,
     info: InfoRequest,
+    model_dir: Option<PathBuf>,
+    lanes: usize,
 }
 
 struct ParseError {
@@ -82,44 +106,14 @@ pub(crate) fn parse() -> Action {
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 fn flags() -> Vec<FlagRow> {
-    vec![
-        FlagRow {
-            flag: "<input>",
-            alias: "",
-            desc: "File to compress or decompress",
-            kind: "path",
-        },
-        FlagRow {
-            flag: "[output]",
-            alias: "",
-            desc: "Output path (defaults next to input)",
-            kind: "path",
-        },
-        FlagRow {
-            flag: "--model-dir",
-            alias: "",
-            desc: "Directory with model weights and tokenizer",
-            kind: "path",
-        },
-        FlagRow {
-            flag: "--no-color",
-            alias: "",
-            desc: "Plain output without color",
-            kind: "bool",
-        },
-        FlagRow {
-            flag: "--help",
-            alias: "-h",
-            desc: "Show help",
-            kind: "bool",
-        },
-        FlagRow {
-            flag: "--version",
-            alias: "-V",
-            desc: "Show the version",
-            kind: "bool",
-        },
-    ]
+    ROWS.iter()
+        .map(|&(flag, alias, desc, kind)| FlagRow {
+            flag,
+            alias,
+            desc,
+            kind,
+        })
+        .collect()
 }
 
 fn parse_args(raw: &[String]) -> Result<Action, ParseError> {
@@ -127,7 +121,7 @@ fn parse_args(raw: &[String]) -> Result<Action, ParseError> {
     let Some(first) = iter.next() else {
         return Err(ParseError {
             title: "missing command".to_string(),
-            detail: "expected 'compress' or 'decompress'".to_string(),
+            detail: "expected 'compress', 'decompress' or 'download'".to_string(),
         });
     };
     match first.as_str() {
@@ -141,8 +135,11 @@ fn parse_args(raw: &[String]) -> Result<Action, ParseError> {
         }
         _ => {}
     }
-    let mode = parse_mode(first)?;
     let tail: Vec<String> = iter.cloned().collect();
+    if first == DOWNLOAD {
+        return parse_download_tail(&tail);
+    }
+    let mode = parse_mode(first)?;
     parse_tail(mode, &tail)
 }
 
@@ -152,7 +149,7 @@ fn parse_mode(raw: &str) -> Result<Mode, ParseError> {
         DECOMPRESS => Ok(Mode::Decompress),
         other => Err(ParseError {
             title: format!("unexpected argument '{other}'"),
-            detail: "expected 'compress' or 'decompress'".to_string(),
+            detail: "expected 'compress', 'decompress' or 'download'".to_string(),
         }),
     }
 }
@@ -160,6 +157,7 @@ fn parse_mode(raw: &str) -> Result<Mode, ParseError> {
 fn parse_tail(mode: Mode, raw: &[String]) -> Result<Action, ParseError> {
     let mut color = ColorChoice::Auto;
     let mut model_dir: Option<PathBuf> = None;
+    let mut lanes = crate::batch::LANES;
     let mut positionals: Vec<PathBuf> = Vec::new();
     let mut iter = raw.iter().peekable();
     let mut info = InfoRequest::None;
@@ -177,35 +175,101 @@ fn parse_tail(mode: Mode, raw: &[String]) -> Result<Action, ParseError> {
                 let val = next_value(flag, inline, &mut iter, "expected a path")?;
                 model_dir = Some(PathBuf::from(val));
             }
-            other if other.starts_with('-') => {
-                return Err(ParseError {
-                    title: format!("unexpected argument '{arg}'"),
-                    detail: "unknown option".to_string(),
-                });
+            "--lanes" => {
+                let val = next_value(flag, inline, &mut iter, "expected a number")?;
+                lanes = parse_lanes(val)?;
             }
+            other if other.starts_with('-') => return Err(unknown_option(arg)),
             _ => positionals.push(PathBuf::from(arg)),
         }
     }
-    let options = TailOptions { color, info };
-    finish_action(mode, &positionals, model_dir, &options)
+    let options = TailOptions {
+        color,
+        info,
+        model_dir,
+        lanes,
+    };
+    finish_action(mode, &positionals, options)
+}
+
+fn parse_download_tail(raw: &[String]) -> Result<Action, ParseError> {
+    let mut color = ColorChoice::Auto;
+    let mut model_dir: Option<PathBuf> = None;
+    let mut force = false;
+    let mut info = InfoRequest::None;
+    let mut iter = raw.iter().peekable();
+    while let Some(arg) = iter.next() {
+        let (flag, inline) = split_flag(arg);
+        match flag {
+            "-h" | "--help" if inline.is_none() => info = InfoRequest::Help,
+            "-V" | "--version" if inline.is_none() => {
+                if !matches!(info, InfoRequest::Help) {
+                    info = InfoRequest::Version;
+                }
+            }
+            "--no-color" if inline.is_none() => color = ColorChoice::Never,
+            "--model-dir" => {
+                let val = next_value(flag, inline, &mut iter, "expected a path")?;
+                model_dir = Some(PathBuf::from(val));
+            }
+            "--force" if inline.is_none() => force = true,
+            other if other.starts_with('-') => return Err(unknown_option(arg)),
+            _ => {
+                return Err(ParseError {
+                    title: format!("unexpected argument '{arg}'"),
+                    detail: "download takes no file arguments".to_string(),
+                });
+            }
+        }
+    }
+    if let Some(action) = info_action(&info, color) {
+        return Ok(action);
+    }
+    Ok(Action::Download(DownloadConfig {
+        model_dir,
+        no_color: matches!(color, ColorChoice::Never),
+        force,
+    }))
+}
+
+fn parse_lanes(raw: &str) -> Result<usize, ParseError> {
+    raw.parse::<usize>()
+        .ok()
+        .filter(|lanes| *lanes >= 1)
+        .ok_or_else(|| ParseError {
+            title: format!("invalid lanes '{raw}'"),
+            detail: "expected a positive integer".to_string(),
+        })
+}
+
+fn unknown_option(arg: &str) -> ParseError {
+    ParseError {
+        title: format!("unexpected argument '{arg}'"),
+        detail: "unknown option".to_string(),
+    }
+}
+
+fn info_action(info: &InfoRequest, color: ColorChoice) -> Option<Action> {
+    match info {
+        InfoRequest::Help => {
+            print_help(color);
+            Some(Action::Exit(0))
+        }
+        InfoRequest::Version => {
+            println!("{VERSION_LINE} {}", env!("CARGO_PKG_VERSION"));
+            Some(Action::Exit(0))
+        }
+        InfoRequest::None => None,
+    }
 }
 
 fn finish_action(
     mode: Mode,
     positionals: &[PathBuf],
-    model_dir: Option<PathBuf>,
-    options: &TailOptions,
+    options: TailOptions,
 ) -> Result<Action, ParseError> {
-    match options.info {
-        InfoRequest::Help => {
-            print_help(options.color);
-            return Ok(Action::Exit(0));
-        }
-        InfoRequest::Version => {
-            println!("{VERSION_LINE} {}", env!("CARGO_PKG_VERSION"));
-            return Ok(Action::Exit(0));
-        }
-        InfoRequest::None => {}
+    if let Some(action) = info_action(&options.info, options.color) {
+        return Ok(action);
     }
     let Some(input) = positionals.first().cloned() else {
         return Err(ParseError {
@@ -229,7 +293,8 @@ fn finish_action(
         input,
         output,
         no_color,
-        model_dir,
+        model_dir: options.model_dir,
+        lanes: options.lanes,
     }))
 }
 
@@ -293,7 +358,7 @@ fn fail_arg(color: ColorChoice, title: &str, detail: &str, hint: Option<&str>) -
 fn print_help(color: ColorChoice) {
     let term = Term::stdout(color);
     let mut out = io::stdout().lock();
-    let header = format!("Jez (v{})", env!("CARGO_PKG_VERSION"));
+    let header = format!("{VERSION_LINE} (v{})", env!("CARGO_PKG_VERSION"));
     term.rule(&mut out, &header);
     for line in wrap(env!("CARGO_PKG_DESCRIPTION"), WIDTH - 2) {
         let _ = writeln!(out, "  {}", term.paint(&line, CYAN));
@@ -306,6 +371,11 @@ fn print_help(color: ColorChoice) {
             "jez <compress|decompress> [options] <input> [output]",
             FOREGROUND
         )
+    );
+    let _ = writeln!(
+        out,
+        "    {}",
+        term.paint("jez download [options]", FOREGROUND)
     );
     term.group(&mut out, "Options");
     print_flag_rows(&term, &mut out);
@@ -347,6 +417,7 @@ fn print_examples(term: &Term, out: &mut io::StdoutLock<'static>) {
 
 fn examples() -> Vec<(&'static str, &'static str)> {
     vec![
+        ("jez download", "fetch model weights to ~/.jez"),
         ("jez compress notes.txt", "notes.txt.jez next to the input"),
         ("jez decompress notes.txt.jez", "restores notes.txt"),
         ("jez compress big.log out.jez", "explicit output path"),

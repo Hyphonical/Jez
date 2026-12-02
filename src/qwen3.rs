@@ -128,14 +128,14 @@ impl KvCache {
         // K is stored transposed ([B, H, D, T]) so scores need no permute.
         let key_t = key.permute([0, 1, 3, 2]);
         let mut keys = match self.keys[layer].take() {
-            Some(buf) => buf,
+            Some(buffer) => buffer,
             None => Tensor::zeros([batch, heads, head_dim, self.window], &self.device),
         };
         keys = keys.slice_assign([0..batch, 0..heads, 0..head_dim, len..len + 1], key_t);
         let key_view = keys.clone().slice_dim(3, 0..len + 1);
         self.keys[layer] = Some(keys);
         let mut values = match self.values[layer].take() {
-            Some(buf) => buf,
+            Some(buffer) => buffer,
             None => Tensor::zeros([batch, heads, self.window, head_dim], &self.device),
         };
         values = values.slice_assign([0..batch, 0..heads, len..len + 1, 0..head_dim], value);
@@ -222,16 +222,8 @@ impl Qwen3Attention {
             .permute([0, 2, 1, 3]);
 
         let half = head_dim / 2;
-        let cos = self
-            .rope_cos
-            .clone()
-            .slice_dim(0, start_pos..start_pos + seq)
-            .reshape([1, 1, seq, half]);
-        let sin = self
-            .rope_sin
-            .clone()
-            .slice_dim(0, start_pos..start_pos + seq)
-            .reshape([1, 1, seq, half]);
+        let cos = rope_slice(&self.rope_cos, start_pos, seq, half);
+        let sin = rope_slice(&self.rope_sin, start_pos, seq, half);
         let query = apply_rope(query, cos.clone(), sin.clone());
         let key = apply_rope(key, cos, sin);
 
@@ -402,6 +394,13 @@ fn rope_tables(
         Tensor::<2>::from_data(TensorData::new(cos_values, shape), device),
         Tensor::<2>::from_data(TensorData::new(sin_values, shape), device),
     )
+}
+
+fn rope_slice(table: &Tensor<2>, start_pos: usize, seq: usize, half: usize) -> Tensor<4> {
+    table
+        .clone()
+        .slice_dim(0, start_pos..start_pos + seq)
+        .reshape([1, 1, seq, half])
 }
 
 fn apply_rope(x: Tensor<4>, cos: Tensor<4>, sin: Tensor<4>) -> Tensor<4> {

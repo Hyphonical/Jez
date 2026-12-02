@@ -12,6 +12,7 @@ use crate::term::Term;
 // ── Constants ────────────────────────────────────────────────────────────────
 const CELLS: usize = 15;
 const DRAW_INTERVAL: Duration = Duration::from_millis(50);
+const BYTES_PER_MIB: f64 = 1_048_576.0;
 #[rustfmt::skip]
 const LEFT:   char = '\u{27E8}';
 #[rustfmt::skip]
@@ -26,6 +27,12 @@ const KNOB:   char = '\u{25CB}';
 const END:    char = '\u{25CF}';
 
 // ── Types ────────────────────────────────────────────────────────────────────
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unit {
+    Tokens,
+    Bytes,
+}
+
 #[rustfmt::skip]
 pub(crate) struct Progress<'a> {
     term:      &'a Term,
@@ -38,6 +45,7 @@ pub(crate) struct Progress<'a> {
     last_done: usize,
     drawn:     bool,
     closed:    bool,
+    unit:      Unit,
 }
 
 // ── Impls ────────────────────────────────────────────────────────────────────
@@ -47,6 +55,25 @@ impl<'a> Progress<'a> {
         out: &'a mut dyn Write,
         label: &'a str,
         total: usize,
+    ) -> Self {
+        Self::with_unit(term, out, label, total, Unit::Tokens)
+    }
+
+    pub(crate) fn new_bytes(
+        term: &'a Term,
+        out: &'a mut dyn Write,
+        label: &'a str,
+        total: usize,
+    ) -> Self {
+        Self::with_unit(term, out, label, total, Unit::Bytes)
+    }
+
+    fn with_unit(
+        term: &'a Term,
+        out: &'a mut dyn Write,
+        label: &'a str,
+        total: usize,
+        unit: Unit,
     ) -> Self {
         Self {
             term,
@@ -59,6 +86,7 @@ impl<'a> Progress<'a> {
             last_done: 0,
             drawn: false,
             closed: false,
+            unit,
         }
     }
 
@@ -113,16 +141,30 @@ impl<'a> Progress<'a> {
 
     fn line(&self) -> String {
         let percent = percent(self.done, self.total);
-        let speed = if self.speed > 0.0 {
-            format!("{:.0} tok/s", self.speed)
-        } else {
-            "— tok/s".to_string()
+        let stats = match self.unit {
+            Unit::Tokens if self.speed > 0.0 => {
+                format!(
+                    "{}/{} tok · {:.0} tok/s",
+                    grouped(self.done),
+                    grouped(self.total),
+                    self.speed
+                )
+            }
+            Unit::Tokens => format!(
+                "{}/{} tok · — tok/s",
+                grouped(self.done),
+                grouped(self.total)
+            ),
+            Unit::Bytes if self.speed > 0.0 => {
+                format!(
+                    "{:.1}/{:.1} MiB · {:.1} MiB/s",
+                    mib(self.done),
+                    mib(self.total),
+                    self.speed / BYTES_PER_MIB
+                )
+            }
+            Unit::Bytes => format!("{:.1}/{:.1} MiB · — MiB/s", mib(self.done), mib(self.total)),
         };
-        let stats = format!(
-            "{}/{} tok · {speed}",
-            grouped(self.done),
-            grouped(self.total)
-        );
         let label = self.term.paint(self.label, CYAN);
         let bar = self.bar();
         let percent_text = self.term.paint(&format!("{percent}%"), FOREGROUND);
@@ -164,6 +206,10 @@ fn percent(done: usize, total: usize) -> u32 {
         return 100;
     }
     ((done as f64 / total as f64) * 100.0).round() as u32
+}
+
+fn mib(bytes: usize) -> f64 {
+    bytes as f64 / BYTES_PER_MIB
 }
 
 fn grouped(value: usize) -> String {

@@ -15,6 +15,7 @@ pub(crate) const WIDTH: usize = 96;
 const H: char = '\u{2501}';
 const CROSS: char = '\u{2715}';
 
+// ── Types ────────────────────────────────────────────────────────────────────
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ColorChoice {
     Auto,
@@ -29,15 +30,14 @@ pub(crate) struct Term {
 // ── Impls ────────────────────────────────────────────────────────────────────
 impl Term {
     pub(crate) fn stderr(choice: ColorChoice) -> Self {
-        let tty = io::stderr().is_terminal();
-        Self {
-            tty,
-            color: tty && matches!(choice, ColorChoice::Auto),
-        }
+        Self::for_stream(io::stderr().is_terminal(), choice)
     }
 
     pub(crate) fn stdout(choice: ColorChoice) -> Self {
-        let tty = io::stdout().is_terminal();
+        Self::for_stream(io::stdout().is_terminal(), choice)
+    }
+
+    fn for_stream(tty: bool, choice: ColorChoice) -> Self {
         Self {
             tty,
             color: tty && matches!(choice, ColorChoice::Auto),
@@ -102,13 +102,11 @@ impl Term {
     ) {
         let header = format!("  {CROSS}  {title}");
         let _ = writeln!(out, "{}", self.paint(&header, RED));
-        if let Some(d) = detail {
-            let line = format!("     {d}");
-            let _ = writeln!(out, "{}", self.paint(&line, FOREGROUND));
-        }
-        if let Some(h) = hint {
-            let line = format!("     {h}");
-            let _ = writeln!(out, "{}", self.paint(&line, CYAN));
+        for (text, color) in [(detail, FOREGROUND), (hint, CYAN)] {
+            if let Some(line_text) = text {
+                let line = format!("     {line_text}");
+                let _ = writeln!(out, "{}", self.paint(&line, color));
+            }
         }
     }
 }
