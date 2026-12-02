@@ -8,7 +8,7 @@ Most compressors look for repeated strings and call it a day. `jez` asks the mod
 
 Text is tokenized, fed through a small language model one token at a time, and each token is arithmetic-coded under the model's exact probability distribution for that position. When the model is confident, the token costs almost nothing — a few bits. When it's surprised, it pays the full price. Decompression replays the same guesses and reads the code back, bit for bit, so it comes out identical every time. No calls to `zlib` (or anything else) afterwards; the probability model *is* the compressor.
 
-The round-trip only stays honest if encoder and decoder see the same numbers, so probabilities are quantized to a 2^24 CDF and the arithmetic coder runs at 32-bit precision. One fudged count and the stream desyncs, which is why batching is fixed at 32 lanes and windows are 512 tokens.
+The round-trip only stays honest if encoder and decoder see the same numbers, so probabilities are quantized to a 2^24 CDF and the arithmetic coder runs at 32-bit precision. One fudged count and the stream desyncs, which is why batching defaults to 32 lanes (`--lanes` exists, but encoder and decoder must agree) and windows are 512 tokens.
 
 Everything runs locally in a pure-Rust binary on Windows, Linux, and macOS. No API keys, no servers, no Python, no C/C++ runtime. Just the model doing its best impression of you.
 
@@ -18,16 +18,20 @@ Everything runs locally in a pure-Rust binary on Windows, Linux, and macOS. No A
 cargo install jez
 ```
 
-`jez` needs its weights next to it before it can do anything useful. There is no first-run downloader yet, so grab them once:
+`jez` needs its weights before it can do anything useful. Fetch them once:
 
-- `Supra-2.5-Pro-Base.safetensors` and `tokenizer.json` in a `./model/` folder, **or**
-- point `jez` somewhere else with `--model-dir <path>`.
+```sh
+jez download
+```
+
+That puts `model.safetensors` and `tokenizer.json` in `~/.jez`, where every later run finds them. Want them somewhere else? Point any command at it with `--model-dir <path>`, or drop in a `Supra-2.5-Pro-Base.safetensors` (or `model.safetensors`) plus `tokenizer.json` under `./model/` yourself.
 
 Weights live at [SupraLabs/Supra2.5-Pro-Base](https://huggingface.co/SupraLabs/Supra2.5-Pro-Base) on Hugging Face. Without them `jez` will tell you exactly what's missing and exit before writing anything.
 
 ## Quick start
 
 ```sh
+jez download
 jez compress notes.txt
 jez decompress notes.txt.jez
 ```
@@ -53,11 +57,14 @@ Progress, ratio, and timing go to `stderr`, so the compressed file is all `jez` 
 
 ```text
 jez <compress|decompress> [options] <input> [output]
+jez download [options]
 ```
 
 | Flag | What it does |
 | --- | --- |
-| `--model-dir <path>` | Directory with `*.safetensors` weights and `tokenizer.json` (default `./model`) |
+| `--model-dir <path>` | Directory with `*.safetensors` weights and `tokenizer.json` (default: `~/.jez`) |
+| `--lanes <n>` | Batch width for compress/decompress (must match decode) |
+| `--force` | Re-download model files even if present (`download` only) |
 | `--no-color` | Plain output without color |
 | `--help`, `-h` | Show help |
 | `--version`, `-V` | Show the version |
@@ -68,7 +75,7 @@ Set `NO_COLOR` or pass `--no-color` when you want it quiet.
 
 Under the hood is a 65.1M-parameter Qwen3 model (`SupraLabs/Supra2.5-Pro-Base`): 12 layers, 640 hidden size, 16,384-token ByteLevel BPE vocabulary, 512-token context window, tied embeddings, RoPE. Inference is pure Rust on `burn` (Flex SIMD backend + Rayon), KV-cached, and driven by the model's log-softmax at every position — no temperature, no sampling, just the distribution.
 
-The weights are never bundled in the crate (it would make it large and undownloadable through no fault of yours). `cargo install jez` gets you the binary; the ~256 MB `.safetensors` and `tokenizer.json` are yours to fetch once and reuse offline.
+The weights are never bundled in the crate (it would make it large and undownloadable through no fault of yours). `cargo install jez` gets you the binary; run `jez download` once for the ~256 MB `.safetensors` and `tokenizer.json`, then reuse them offline.
 
 Compressed files are `JEZ1`-framed: a small header with the original length and per-window token counts, then one arithmetic-coded stream per window.
 
