@@ -13,7 +13,7 @@ exclude = [".github/", "/model/*.bpk", "/model/*.safetensors"]
 anyhow = "1"
 burn = { version = "0.23.0-pre.2", default-features = false, features = ["flex", "store", "safetensors", "simd", "rayon"] }
 burn-store = "0.23.0-pre.2"
-tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
+tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 [features]
